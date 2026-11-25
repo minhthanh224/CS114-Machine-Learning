@@ -1,0 +1,12 @@
+# Dataset & weights
+data/
+*.pth
+*.pt
+*.ckpt
+*.h5
+*.zip
+
+# Python / Jupyter
+__pycache__/
+.ipynb_checkpoints/
+.venv/
