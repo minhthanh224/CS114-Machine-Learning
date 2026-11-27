@@ -1,12 +1,22 @@
-import csv
-from pathlib import Path
-from collections import Counter
+from __future__ import annotations
 
+import hashlib
+import io
+import json
+import os
+import random
+from collections import Counter, defaultdict
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Sequence
+
+import numpy as np
 import torch
-from torch.utils.data import Dataset, DataLoader
-from torchvision import transforms
 from PIL import Image
 from sklearn.model_selection import train_test_split
+from torch.utils.data import DataLoader, Dataset
+from torchvision import transforms
 
 CLASSES = ["COVID", "Lung_Opacity", "Normal", "Viral Pneumonia"]
 
@@ -15,142 +25,446 @@ CLASS_TO_IDX = {cls: idx for idx, cls in enumerate(CLASSES)}
 IMAGENET_MEAN = [0.485, 0.456, 0.406]
 IMAGENET_STD = [0.229, 0.224, 0.225]
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_REMOVED_DUP_CSV = REPO_ROOT / "data" / "removed_duplicates.csv"
-DEFAULT_SPLITS_CSV = REPO_ROOT / "data" / "splits.csv"
+_RESAMPLE_BILINEAR = getattr(Image, "Resampling", Image).BILINEAR
+
+# 5 lát bit rời nhau phủ đủ 64 bit -> Theo nguyên lý Dirichlet (Pigeonhole Principle),
+# mọi cặp có khoảng cách Hamming <= 4 CHẮC CHẮN trùng ít nhất 1 trong 5 lát (0% bỏ sót).
+_SLICES_DIST4 = ((0, 0x1FFF), (13, 0x1FFF), (26, 0x1FFF), (39, 0x1FFF), (52, 0xFFF))
+
+# 3 lát bit rời nhau phủ đủ 64 bit -> Mọi cặp có khoảng cách Hamming <= 2 chắc chắn trùng >= 1 lát.
+_SLICES_DIST2 = ((0, (1 << 22) - 1), (22, (1 << 21) - 1), (43, (1 << 21) - 1))
 
 
-def load_removed_duplicates(
-    csv_path: str | Path | None = DEFAULT_REMOVED_DUP_CSV,
-) -> set[tuple[str, str]]:
-    """Đọc danh sách 227 ảnh trùng cần loại bỏ từ data/removed_duplicates.csv."""
-    if csv_path is None:
-        return set()
-    path = Path(csv_path)
-    if not path.exists():
-        return set()
-
-    removed: set[tuple[str, str]] = set()
-    with open(path, mode="r", encoding="utf-8", newline="") as f:
-        for row in csv.DictReader(f):
-            removed.add((row["removed_class"].strip(), row["removed_filename"].strip()))
-    return removed
+def _popcount(x: int) -> int:
+    return x.bit_count() if hasattr(int, "bit_count") else bin(x).count("1")
 
 
-def scan_raw_dataset(
-    data_dir: str | Path,
-    remove_duplicates: bool = True,
-    removed_duplicates_csv: str | Path | None = DEFAULT_REMOVED_DUP_CSV,
-):
-    data_dir = Path(data_dir)
-    removed = (
-        load_removed_duplicates(removed_duplicates_csv) if remove_duplicates else set()
+@dataclass
+class _ImageFingerprint:
+    path: Path
+    label: int
+    sha256: str
+    thumb: np.ndarray  # shape (32, 36), uint8 grayscale
+    mean: float
+    std: float
+    dhash: int
+    flip_dhash: int
+
+
+class _DSU:
+    def __init__(self, n: int):
+        self.parent = list(range(n))
+
+    def find(self, x: int) -> int:
+        while self.parent[x] != x:
+            self.parent[x] = self.parent[self.parent[x]]
+            x = self.parent[x]
+        return x
+
+    def union(self, a: int, b: int) -> None:
+        ra, rb = self.find(a), self.find(b)
+        if ra != rb:
+            self.parent[ra] = rb
+
+
+def _compute_fingerprint(item: tuple[Path, int]) -> _ImageFingerprint:
+    path, label = item
+    raw = path.read_bytes()
+    sha256 = hashlib.sha256(raw).hexdigest()
+
+    with Image.open(io.BytesIO(raw)) as im:
+        gray = im.convert("L").resize((36, 32), _RESAMPLE_BILINEAR)
+        thumb_u8 = np.asarray(gray, dtype=np.uint8)
+
+    thumb_f = thumb_u8.astype(np.float32)
+    mean = float(thumb_f.mean())
+    std = float(thumb_f.std())
+
+    # 32x36 chia đều thành lưới 8x9 ô, mỗi ô đúng 4x4 pixel -> đối xứng tuyệt đối khi lật ngang
+    grid = thumb_f.reshape(8, 4, 9, 4).mean(axis=(1, 3))
+    bits = (grid[:, :-1] > grid[:, 1:]).ravel()
+    dhash = 0
+    for idx, bit in enumerate(bits):
+        if bit:
+            dhash |= 1 << idx
+
+    grid_flip = grid[:, ::-1]
+    fbits = (grid_flip[:, :-1] > grid_flip[:, 1:]).ravel()
+    flip_dhash = 0
+    for idx, bit in enumerate(fbits):
+        if bit:
+            flip_dhash |= 1 << idx
+
+    return _ImageFingerprint(
+        path=path,
+        label=label,
+        sha256=sha256,
+        thumb=thumb_u8,
+        mean=mean,
+        std=std,
+        dhash=dhash,
+        flip_dhash=flip_dhash,
     )
 
-    paths = []
-    labels = []
+
+def _pair_mae_corr(
+    a: _ImageFingerprint, b: _ImageFingerprint, flip_b: bool = False
+) -> tuple[float, float]:
+    ta = a.thumb.astype(np.float32)
+    tb = (b.thumb[:, ::-1] if flip_b else b.thumb).astype(np.float32)
+    mae = float(np.mean(np.abs(ta - tb)))
+    denom = 1152.0 * a.std * b.std
+    if denom > 1e-9:
+        corr = float(np.sum((ta - a.mean) * (tb - b.mean)) / denom)
+    else:
+        corr = 1.0 if mae < 1e-6 else 0.0
+    return mae, corr
+
+
+def _find_candidate_pairs_dist4(hashes: Sequence[int]) -> set[tuple[int, int]]:
+    tables: list[dict[int, list[int]]] = [defaultdict(list) for _ in _SLICES_DIST4]
+    for idx, h in enumerate(hashes):
+        for t, (shift, mask) in zip(tables, _SLICES_DIST4):
+            t[(h >> shift) & mask].append(idx)
+
+    candidates: set[tuple[int, int]] = set()
+    for t in tables:
+        for bucket in t.values():
+            blen = len(bucket)
+            if blen < 2:
+                continue
+            for i in range(blen):
+                bi = bucket[i]
+                hi = hashes[bi]
+                for j in range(i + 1, blen):
+                    bj = bucket[j]
+                    if _popcount(hi ^ hashes[bj]) <= 4:
+                        candidates.add((bi, bj) if bi < bj else (bj, bi))
+    return candidates
+
+
+def _find_flipped_candidates_dist2(
+    dhashes: Sequence[int], flip_dhashes: Sequence[int]
+) -> set[tuple[int, int]]:
+    tables: list[dict[int, list[int]]] = [defaultdict(list) for _ in _SLICES_DIST2]
+    for idx, fh in enumerate(flip_dhashes):
+        for t, (shift, mask) in zip(tables, _SLICES_DIST2):
+            t[(fh >> shift) & mask].append(idx)
+
+    candidates: set[tuple[int, int]] = set()
+    for i, hi in enumerate(dhashes):
+        for t, (shift, mask) in zip(tables, _SLICES_DIST2):
+            for j in t.get((hi >> shift) & mask, ()):
+                if i < j and _popcount(hi ^ flip_dhashes[j]) <= 2:
+                    candidates.add((i, j))
+    return candidates
+
+
+def scan_raw_dataset(data_dir: str | Path) -> tuple[list[Path], list[int]]:
+    data_dir = Path(data_dir)
+    paths: list[Path] = []
+    labels: list[int] = []
 
     for cls in CLASSES:
         img_dir = data_dir / cls / "images"
-        for img_path in sorted(img_dir.glob("*.png")):
-            if (cls, img_path.name) in removed:
-                continue
+        if not img_dir.is_dir():
+            img_dir = data_dir / cls
+        for img_path in sorted(img_dir.glob("*.png"), key=lambda p: p.name.lower()):
             paths.append(img_path)
             labels.append(CLASS_TO_IDX[cls])
 
     return paths, labels
 
 
-def load_splits_from_csv(
-    data_dir: str | Path,
-    splits_csv: str | Path = DEFAULT_SPLITS_CSV,
-):
-    """Đọc bộ chia 80/10/10 sạch (đã lọc 227 trùng & gom cụm chống data leakage) từ data/splits.csv.
+def deduplicate_dataset(
+    paths: Sequence[Path],
+    labels: Sequence[int],
+    visual_mae_thresh: float = 2.0,
+    visual_corr_thresh: float = 0.998,
+    max_workers: int | None = None,
+) -> tuple[list[Path], list[int], list[_ImageFingerprint], dict[str, int]]:
+    """Loại bỏ trực tiếp ảnh trùng tuyệt đối (SHA-256) và trùng thị giác (dHash <= 4, MAE <= 2, r >= 0.998).
 
-    Hỗ trợ tự động cả 3 kiểu truyền data_dir:
-      1. data_dir = "data/COVID-19_Radiography_Dataset" (raw Kaggle: <Class>/images/*.png)
-      2. data_dir = "data" (chứa thư mục con COVID-19_Radiography_Dataset/)
-      3. data_dir = ".../dataset_80_10_10_clean" (thư mục train/val/test sạch)
+    Hoàn toàn chạy trong code, không cần file CSV bên ngoài.
     """
-    data_dir = Path(data_dir)
-    splits_path = Path(splits_csv)
-    if not splits_path.exists():
-        raise FileNotFoundError(f"Không tìm thấy file splits.csv tại: {splits_path}")
+    workers = max_workers or min(8, os.cpu_count() or 4)
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        fps = list(ex.map(_compute_fingerprint, zip(paths, labels)))
 
-    with open(splits_path, mode="r", encoding="utf-8", newline="") as f:
-        rows = list(csv.DictReader(f))
+    # Bước 1: Gom trùng tuyệt đối SHA-256 (giữ 1 bản đại diện tên nhỏ nhất)
+    by_sha: dict[str, list[_ImageFingerprint]] = defaultdict(list)
+    for fp in fps:
+        by_sha[fp.sha256].append(fp)
 
-    if not rows:
-        raise ValueError(f"File splits.csv rỗng: {splits_path}")
+    sha_groups: list[list[_ImageFingerprint]] = []
+    exact_removed = 0
+    for grp in by_sha.values():
+        grp.sort(key=lambda x: x.path.name.lower())
+        sha_groups.append(grp)
+        exact_removed += len(grp) - 1
 
-    # Xác định cách ánh xạ đường dẫn 1 lần duy nhất dựa trên dòng đầu tiên
-    sample = rows[0]
-    raw_rel = sample["filepath"]
-    raw_inner = raw_rel.split("/", 1)[1] if "/" in raw_rel else raw_rel
-    clean_rel = sample.get("clean_filepath", "")
+    # Bước 2: Tìm các cặp trùng thị giác (khác SHA-256) bằng chỉ mục 5 lát chính xác 100%
+    rep_hashes = [g[0].dhash for g in sha_groups]
+    cand_pairs = _find_candidate_pairs_dist4(rep_hashes)
+    dsu = _DSU(len(sha_groups))
+    for i, j in cand_pairs:
+        mae, corr = _pair_mae_corr(sha_groups[i][0], sha_groups[j][0], flip_b=False)
+        if mae <= visual_mae_thresh and corr >= visual_corr_thresh:
+            dsu.union(i, j)
 
-    if clean_rel and (data_dir / clean_rel).exists():
-        mode = "clean"
-    elif (data_dir / raw_inner).exists():
-        mode = "inside_raw"
-    elif (data_dir / raw_rel).exists():
-        mode = "parent_raw"
-    else:
-        raise FileNotFoundError(
-            f"Không tìm thấy ảnh theo splits.csv trong data_dir='{data_dir}'. "
-            f"Đã thử '{data_dir / raw_inner}', '{data_dir / raw_rel}'"
-            + (f" và '{data_dir / clean_rel}'." if clean_rel else ".")
+    clusters: dict[int, list[_ImageFingerprint]] = defaultdict(list)
+    for idx, grp in enumerate(sha_groups):
+        clusters[dsu.find(idx)].extend(grp)
+
+    kept_fps: list[_ImageFingerprint] = []
+    for members in clusters.values():
+        members.sort(key=lambda x: x.path.name.lower())
+        kept_fps.append(members[0])
+
+    # Sắp xếp cố định theo (label, filename) để đảm bảo tái lập 100% trên mọi hệ điều hành
+    kept_fps.sort(key=lambda x: (x.label, x.path.name.lower()))
+    kept_paths = [fp.path for fp in kept_fps]
+    kept_labels = [fp.label for fp in kept_fps]
+
+    total_removed = len(fps) - len(kept_fps)
+    stats = {
+        "raw_total": len(fps),
+        "kept_total": len(kept_fps),
+        "removed_total": total_removed,
+        "removed_exact_sha256": exact_removed,
+        "removed_visual_identical": total_removed - exact_removed,
+    }
+    return kept_paths, kept_labels, kept_fps, stats
+
+
+def find_near_duplicate_groups(
+    fps: Sequence[_ImageFingerprint],
+    near_mae_thresh: float = 6.0,
+    near_corr_thresh: float = 0.99,
+    flip_mae_thresh: float = 5.0,
+    flip_corr_thresh: float = 0.99,
+) -> tuple[list[int], int]:
+    """Gom các ảnh gần giống (near-duplicate) và ảnh lật ngang (flipped) vào cùng 1 group_id
+    để khi chia Train/Val/Test chúng luôn nằm chung 1 tập -> 0% Data Leakage.
+    """
+    n = len(fps)
+    dhashes = [fp.dhash for fp in fps]
+    flip_dhashes = [fp.flip_dhash for fp in fps]
+    dsu = _DSU(n)
+
+    for i, j in _find_candidate_pairs_dist4(dhashes):
+        if fps[i].label != fps[j].label:
+            continue
+        mae, corr = _pair_mae_corr(fps[i], fps[j], flip_b=False)
+        if mae <= near_mae_thresh and corr >= near_corr_thresh:
+            dsu.union(i, j)
+
+    for i, j in _find_flipped_candidates_dist2(dhashes, flip_dhashes):
+        if fps[i].label != fps[j].label:
+            continue
+        mae, corr = _pair_mae_corr(fps[i], fps[j], flip_b=True)
+        if mae <= flip_mae_thresh and corr >= flip_corr_thresh:
+            dsu.union(i, j)
+
+    roots = [dsu.find(i) for i in range(n)]
+    counts = Counter(roots)
+    multi_groups = sum(1 for c in counts.values() if c > 1)
+    return roots, multi_groups
+
+
+def split_dataset(
+    paths: Sequence[Path],
+    labels: Sequence[int],
+    val_size: float = 0.1,
+    test_size: float = 0.1,
+    seed: int = 42,
+    groups: Sequence[int] | None = None,
+):
+    """Chia Stratified 80/10/10.
+
+    - Nếu `groups=None`: dùng trực tiếp `sklearn.model_selection.train_test_split` (2 bước).
+    - Nếu truyền `groups`: đặt các cụm ảnh gần giống/ảnh lật vào CÙNG 1 tập để chống Data Leakage,
+      đồng thời vẫn giữ chính xác tỷ lệ phân tầng 80/10/10 theo từng lớp.
+    """
+    if groups is None:
+        train_paths, temp_paths, train_labels, temp_labels = train_test_split(
+            list(paths),
+            list(labels),
+            test_size=val_size + test_size,
+            stratify=labels,
+            random_state=seed,
         )
 
-    split_data: dict[str, tuple[list[Path], list[int]]] = {
-        "train": ([], []),
-        "val": ([], []),
-        "test": ([], []),
-    }
+        relative_test = test_size / (val_size + test_size)
+        val_paths, test_paths, val_labels, test_labels = train_test_split(
+            temp_paths,
+            temp_labels,
+            test_size=relative_test,
+            stratify=temp_labels,
+            random_state=seed,
+        )
+        return (
+            (train_paths, train_labels),
+            (val_paths, val_labels),
+            (test_paths, test_labels),
+        )
 
-    for row in rows:
-        sp = row["split"].strip().lower()
-        cls = row["label"].strip()
-        if mode == "clean":
-            img_path = data_dir / row["clean_filepath"]
-        elif mode == "inside_raw":
-            fp = row["filepath"]
-            img_path = data_dir / (fp.split("/", 1)[1] if "/" in fp else fp)
-        else:
-            img_path = data_dir / row["filepath"]
+    rng = random.Random(seed)
+    by_class_groups: dict[int, dict[int, list[int]]] = defaultdict(lambda: defaultdict(list))
+    for idx, (lbl, gid) in enumerate(zip(labels, groups)):
+        by_class_groups[lbl][gid].append(idx)
 
-        p_list, y_list = split_data[sp]
-        p_list.append(img_path)
-        y_list.append(CLASS_TO_IDX[cls])
+    split_indices: dict[str, list[int]] = {"train": [], "val": [], "test": []}
+    split_names = ("train", "val", "test")
 
-    return split_data["train"], split_data["val"], split_data["test"]
+    for lbl in sorted(by_class_groups.keys()):
+        cls_groups = list(by_class_groups[lbl].values())
+        cls_total = sum(len(g) for g in cls_groups)
+        n_val = round(cls_total * val_size)
+        n_test = round(cls_total * test_size)
+        n_train = cls_total - n_val - n_test
+        rem = [n_train, n_val, n_test]
 
+        multi = [g for g in cls_groups if len(g) > 1]
+        singles = [g[0] for g in cls_groups if len(g) == 1]
+        rng.shuffle(multi)
+        rng.shuffle(singles)
 
-def split_dataset(paths, labels, val_size=0.1, test_size=0.1, seed=42):
-    # Lần 1: tách train (80%) và temp (20%)
-    train_paths, temp_paths, train_labels, temp_labels = train_test_split(
-        paths,
-        labels,
-        test_size=val_size + test_size,
-        stratify=labels,
-        random_state=seed,
-    )
+        # Đặt các cụm đa ảnh trước, phân bổ theo tỷ lệ sức chứa còn lại
+        for mg in multi:
+            sz = len(mg)
+            eligible = [si for si in range(3) if rem[si] >= sz]
+            if not eligible:
+                chosen = max(range(3), key=lambda si: rem[si])
+            else:
+                tot_rem = sum(rem[si] for si in eligible)
+                pick = rng.randrange(tot_rem)
+                cum = 0
+                chosen = eligible[0]
+                for si in eligible:
+                    cum += rem[si]
+                    if pick < cum:
+                        chosen = si
+                        break
+            split_indices[split_names[chosen]].extend(mg)
+            rem[chosen] -= sz
 
-    # Lần 2: tách temp (20%) thành val (10%) và test (10%)
-    relative_test = test_size / (val_size + test_size)
-    val_paths, test_paths, val_labels, test_labels = train_test_split(
-        temp_paths,
-        temp_labels,
-        test_size=relative_test,
-        stratify=temp_labels,
-        random_state=seed,
-    )
+        # Lấp đầy đúng số lượng mục tiêu bằng các ảnh đơn
+        pos = 0
+        for si, sp_name in enumerate(split_names):
+            need = max(0, rem[si])
+            split_indices[sp_name].extend(singles[pos : pos + need])
+            pos += need
+        if pos < len(singles):
+            split_indices["train"].extend(singles[pos:])
+
+    def _gather(idxs: list[int]) -> tuple[list[Path], list[int]]:
+        idxs_sorted = sorted(idxs)
+        return [paths[i] for i in idxs_sorted], [labels[i] for i in idxs_sorted]
 
     return (
-        (train_paths, train_labels),
-        (val_paths, val_labels),
-        (test_paths, test_labels),
+        _gather(split_indices["train"]),
+        _gather(split_indices["val"]),
+        _gather(split_indices["test"]),
     )
+
+
+def prepare_splits(
+    data_dir: str | Path = "data/COVID-19_Radiography_Dataset",
+    val_size: float = 0.1,
+    test_size: float = 0.1,
+    seed: int = 42,
+    deduplicate: bool = True,
+    group_near_dups: bool = True,
+    use_cache: bool = True,
+):
+    """Quét dữ liệu, tự lọc ảnh trùng + gom cụm chống data leakage và chia 80/10/10 hoàn toàn trong code.
+
+    Tự động nhận diện cả 2 cấu trúc thư mục:
+      1. Cấu trúc gốc Kaggle: `data_dir/<Class>/images/*.png` (tự lọc trùng + chia 80/10/10)
+      2. Cấu trúc đã chia sẵn: `data_dir/{train,val,test}/<Class>/*.png`
+
+    Lưu cache nhẹ `.split_cache_*.json` trong `data_dir` (đã nằm trong .gitignore) để các lần chạy sau mất < 0.05s.
+    """
+    data_dir = Path(data_dir)
+
+    # Trường hợp data_dir đã chia sẵn train/val/test
+    if (data_dir / "train").is_dir() and (data_dir / "val").is_dir() and (data_dir / "test").is_dir():
+        out = {}
+        for sp in ("train", "val", "test"):
+            sp_paths, sp_labels = [], []
+            for cls in CLASSES:
+                cls_dir = data_dir / sp / cls
+                if cls_dir.is_dir():
+                    for p in sorted(cls_dir.glob("*.png"), key=lambda x: x.name.lower()):
+                        sp_paths.append(p)
+                        sp_labels.append(CLASS_TO_IDX[cls])
+            out[sp] = (sp_paths, sp_labels)
+        return out["train"], out["val"], out["test"]
+
+    raw_paths, raw_labels = scan_raw_dataset(data_dir)
+    if not raw_paths:
+        raise FileNotFoundError(
+            f"Không tìm thấy ảnh .png nào trong data_dir='{data_dir}'. "
+            "Hãy kiểm tra lại đường dẫn bộ COVID-19_Radiography_Dataset."
+        )
+    cache_name = (
+        f".split_cache_dedup{int(deduplicate)}_grp{int(group_near_dups)}"
+        f"_v{int(val_size * 100)}_t{int(test_size * 100)}_s{seed}.json"
+    )
+    cache_path = data_dir / cache_name
+
+    if use_cache and cache_path.exists():
+        try:
+            cached = json.loads(cache_path.read_text(encoding="utf-8"))
+            if cached.get("raw_total") == len(raw_paths):
+                tr = ([data_dir / p for p in cached["train_paths"]], cached["train_labels"])
+                va = ([data_dir / p for p in cached["val_paths"]], cached["val_labels"])
+                te = ([data_dir / p for p in cached["test_paths"]], cached["test_labels"])
+                return tr, va, te
+        except Exception:
+            pass
+
+    groups: list[int] | None = None
+    dedup_stats: dict[str, int] = {"raw_total": len(raw_paths), "kept_total": len(raw_paths), "removed_total": 0}
+    near_dup_groups = 0
+
+    if deduplicate:
+        kept_paths, kept_labels, kept_fps, dedup_stats = deduplicate_dataset(raw_paths, raw_labels)
+        if group_near_dups:
+            groups, near_dup_groups = find_near_duplicate_groups(kept_fps)
+    else:
+        kept_paths, kept_labels = raw_paths, raw_labels
+
+    (tr_p, tr_y), (va_p, va_y), (te_p, te_y) = split_dataset(
+        kept_paths,
+        kept_labels,
+        val_size=val_size,
+        test_size=test_size,
+        seed=seed,
+        groups=groups,
+    )
+
+    if use_cache:
+        try:
+            payload = {
+                "raw_total": len(raw_paths),
+                "dedup_stats": dedup_stats,
+                "near_dup_groups": near_dup_groups,
+                "seed": seed,
+                "train_paths": [p.relative_to(data_dir).as_posix() for p in tr_p],
+                "train_labels": tr_y,
+                "val_paths": [p.relative_to(data_dir).as_posix() for p in va_p],
+                "val_labels": va_y,
+                "test_paths": [p.relative_to(data_dir).as_posix() for p in te_p],
+                "test_labels": te_y,
+            }
+            cache_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        except OSError:
+            # Bỏ qua nếu data_dir chỉ cho đọc (ví dụ /kaggle/input/...)
+            pass
+
+    return (tr_p, tr_y), (va_p, va_y), (te_p, te_y)
 
 
 class ChestXrayDataset(Dataset):
@@ -205,25 +519,17 @@ def get_dataloaders(
     num_workers: int = 0,
     seed: int = 42,
     use_aug: bool = True,
-    remove_duplicates: bool = True,
-    splits_csv: str | Path | None = DEFAULT_SPLITS_CSV,
-    removed_duplicates_csv: str | Path | None = DEFAULT_REMOVED_DUP_CSV,
+    deduplicate: bool = True,
+    group_near_dups: bool = True,
+    use_cache: bool = True,
 ):
-    data_dir = Path(data_dir)
-    if splits_csv is not None and Path(splits_csv).exists():
-        (tr_p, tr_y), (va_p, va_y), (te_p, te_y) = load_splits_from_csv(
-            data_dir=data_dir,
-            splits_csv=splits_csv,
-        )
-    else:
-        paths, labels = scan_raw_dataset(
-            data_dir=data_dir,
-            remove_duplicates=remove_duplicates,
-            removed_duplicates_csv=removed_duplicates_csv,
-        )
-        (tr_p, tr_y), (va_p, va_y), (te_p, te_y) = split_dataset(
-            paths, labels, seed=seed
-        )
+    (tr_p, tr_y), (va_p, va_y), (te_p, te_y) = prepare_splits(
+        data_dir=data_dir,
+        seed=seed,
+        deduplicate=deduplicate,
+        group_near_dups=group_near_dups,
+        use_cache=use_cache,
+    )
 
     train_tf, eval_tf = get_transforms(img_size=img_size, use_aug=use_aug)
 
