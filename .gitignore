@@ -1,5 +1,8 @@
-# Dataset & weights
-data/
+# Dataset & weights (keep lightweight dedup/split metadata files)
+data/*
+!data/removed_duplicates.csv
+!data/splits.csv
+!data/dataset_summary.json
 *.pth
 *.pt
 *.ckpt

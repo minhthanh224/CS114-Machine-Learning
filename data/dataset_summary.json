@@ -1,0 +1,26 @@
+{
+  "source_archive": "data/COVID-19_Radiography_Dataset (Kaggle archive.zip)",
+  "output_directory": "data/splits.csv",
+  "image_format": "PNG 299x299 24-bit RGB (3 channels)",
+  "offline_augmentation": false,
+  "masks_included": false,
+  "masks_skipped_from_archive": 21165,
+  "mask_resolution_in_archive": "256x256",
+  "split_policy": "Stratified 80/10/10 (atomic grouping for near-duplicates and flipped pairs)",
+  "split_seed": 42,
+  "raw_pixel_formats": { "Format32bppArgb": 21025, "Format24bppRgb": 140 },
+  "output_pixel_formats": { "Format24bppRgb": 20938 },
+  "imbalance_ratio_max_to_min": 7.6196,
+  "counts": {
+    "raw_total": 21165,
+    "removed_duplicates": 227,
+    "deduplicated_unique": 20938,
+    "split_totals": { "train": 16750, "val": 2094, "test": 2094 },
+    "per_class": {
+      "COVID": { "raw": 3616, "removed": 219, "dedup": 3397, "ratio_pct": 16.22, "train": 2717, "val": 340, "test": 340, "class_weight": 1.5412 },
+      "Lung_Opacity": { "raw": 6012, "removed": 0, "dedup": 6012, "ratio_pct": 28.71, "train": 4810, "val": 601, "test": 601, "class_weight": 0.8706 },
+      "Normal": { "raw": 10192, "removed": 1, "dedup": 10191, "ratio_pct": 48.67, "train": 8153, "val": 1019, "test": 1019, "class_weight": 0.5136 },
+      "Viral Pneumonia": { "raw": 1345, "removed": 7, "dedup": 1338, "ratio_pct": 6.39, "train": 1070, "val": 134, "test": 134, "class_weight": 3.9136 }
+    }
+  }
+}
