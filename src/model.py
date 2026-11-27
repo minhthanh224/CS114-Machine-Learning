@@ -1,8 +1,25 @@
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any, Sequence
+
+import numpy as np
 import torch
 import torch.nn as nn
+from PIL import Image
+from sklearn.decomposition import PCA
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.linear_model import LogisticRegression
+from sklearn.neighbors import KNeighborsClassifier
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import StandardScaler
+from sklearn.svm import SVC
 from torchvision import models
 
-MODELS = ["custom_cnn", "resnet50"]
+MODELS = ["custom_cnn", "resnet50", "densenet121"]
+TRADITIONAL_MODELS = ["knn", "svm", "random_forest", "logreg"]
+ALL_MODELS = MODELS + TRADITIONAL_MODELS
+
 
 def _conv_block(in_channels: int, out_channels: int) -> nn.Sequential:
     return nn.Sequential(
@@ -36,6 +53,7 @@ class CustomCNN(nn.Module):
         x = self.classifier(x)
         return x
 
+
 def build_resnet50(
     num_classes: int = 4,
     pretrained: bool = True,
@@ -56,6 +74,28 @@ def build_resnet50(
     )
     return model
 
+
+def build_densenet121(
+    num_classes: int = 4,
+    pretrained: bool = True,
+    freeze_backbone: bool = False,
+    dropout: float = 0.3,
+) -> nn.Module:
+    weights = models.DenseNet121_Weights.DEFAULT if pretrained else None
+    model = models.densenet121(weights=weights)
+
+    if freeze_backbone:
+        for param in model.parameters():
+            param.requires_grad = False
+
+    in_features = model.classifier.in_features  # 1024
+    model.classifier = nn.Sequential(
+        nn.Dropout(p=dropout),
+        nn.Linear(in_features, num_classes),
+    )
+    return model
+
+
 def build_model(
     model_name: str,
     num_classes: int = 4,
@@ -74,9 +114,196 @@ def build_model(
             freeze_backbone=freeze_backbone,
             dropout=dropout,
         )
+    if name == "densenet121":
+        return build_densenet121(
+            num_classes=num_classes,
+            pretrained=pretrained,
+            freeze_backbone=freeze_backbone,
+            dropout=dropout,
+        )
+
+    raise ValueError(
+        f"Không hỗ trợ deep model '{model_name}'. Các lựa chọn hợp lệ: {MODELS}. "
+        f"Nếu muốn dùng mô hình truyền thống ({TRADITIONAL_MODELS}), hãy gọi build_traditional_model()."
+    )
 
 
 def count_parameters(model: nn.Module) -> tuple[int, int]:
     total = sum(p.numel() for p in model.parameters())
     trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
     return total, trainable
+
+
+# ============================================================================
+# PHƯƠNG PHÁP MACHINE LEARNING TRUYỀN THỐNG (KNN, SVM, Random Forest, LogReg)
+# ============================================================================
+
+def _numpy_hog(gray: np.ndarray, cell_size: int = 8, num_bins: int = 9) -> np.ndarray:
+    """Tính đặc trưng HOG nhẹ thuần NumPy (fallback khi máy không cài scikit-image)."""
+    gx = np.zeros_like(gray, dtype=np.float32)
+    gy = np.zeros_like(gray, dtype=np.float32)
+    gx[:, 1:-1] = gray[:, 2:] - gray[:, :-2]
+    gy[1:-1, :] = gray[2:, :] - gray[:-2, :]
+
+    mag = np.hypot(gx, gy)
+    ang = (np.degrees(np.arctan2(gy, gx)) % 180.0)
+    bin_idx = np.clip((ang / (180.0 / num_bins)).astype(np.int32), 0, num_bins - 1)
+
+    h, w = gray.shape
+    cy, cx = h // cell_size, w // cell_size
+    hist = np.zeros((cy, cx, num_bins), dtype=np.float32)
+
+    for iy in range(cy):
+        y0, y1 = iy * cell_size, (iy + 1) * cell_size
+        for ix in range(cx):
+            x0, x1 = ix * cell_size, (ix + 1) * cell_size
+            cell_bins = bin_idx[y0:y1, x0:x1].ravel()
+            cell_mags = mag[y0:y1, x0:x1].ravel()
+            hist[iy, ix] = np.bincount(cell_bins, weights=cell_mags, minlength=num_bins)
+
+    # Chuẩn hóa L2 theo block 2x2
+    blocks = []
+    eps = 1e-6
+    for iy in range(cy - 1):
+        for ix in range(cx - 1):
+            blk = hist[iy : iy + 2, ix : ix + 2, :].ravel()
+            norm = np.sqrt(np.sum(blk * blk) + eps)
+            blocks.append(blk / norm)
+    return np.concatenate(blocks, axis=0) if blocks else hist.ravel()
+
+
+def extract_image_features(
+    paths: Sequence[str | Path],
+    img_size: int = 64,
+    method: str = "hog",
+) -> np.ndarray:
+    """Trích xuất ma trận đặc trưng 2D (N, D) từ danh sách đường dẫn ảnh cho KNN / SVM / RF / LogReg.
+
+    Args:
+        paths: Danh sách đường dẫn ảnh (trực tiếp từ load_splits_from_csv hoặc split_dataset).
+        img_size: Kích thước resize trước khi trích đặc trưng (mặc định 64x64 để nhanh & gọn RAM).
+        method:
+            - "hog"           : Histogram of Oriented Gradients (khuyên dùng cho ảnh X-quang)
+            - "flatten"       : Trải phẳng ảnh xám chuẩn hóa [0, 1]
+            - "hog_histogram" : Ghép HOG + Histogram cường độ sáng 32 bins + (mean, std)
+    """
+    method_norm = method.strip().lower()
+    if method_norm not in {"hog", "flatten", "hog_histogram"}:
+        raise ValueError(
+            f"method='{method}' không hợp lệ. Chọn 1 trong: 'hog', 'flatten', 'hog_histogram'."
+        )
+
+    skimage_hog = None
+    if method_norm in {"hog", "hog_histogram"}:
+        try:
+            from skimage.feature import hog as _sk_hog
+
+            skimage_hog = _sk_hog
+        except ImportError:
+            skimage_hog = None
+
+    if not paths:
+        raise ValueError("Danh sách paths rỗng.")
+
+    resample_bilinear = getattr(Image, "Resampling", Image).BILINEAR
+    feats: list[np.ndarray] = []
+    for p in paths:
+        with Image.open(p) as im:
+            gray = im.convert("L").resize((img_size, img_size), resample_bilinear)
+            arr = np.asarray(gray, dtype=np.float32) / 255.0
+
+        if method_norm == "flatten":
+            vec = arr.ravel()
+        else:
+            if skimage_hog is not None:
+                hog_vec = skimage_hog(
+                    arr,
+                    orientations=9,
+                    pixels_per_cell=(8, 8),
+                    cells_per_block=(2, 2),
+                    block_norm="L2-Hys",
+                    feature_vector=True,
+                ).astype(np.float32)
+            else:
+                hog_vec = _numpy_hog(arr, cell_size=8, num_bins=9)
+
+            if method_norm == "hog":
+                vec = hog_vec
+            else:
+                hist, _ = np.histogram(arr, bins=32, range=(0.0, 1.0), density=True)
+                stats = np.array([arr.mean(), arr.std()], dtype=np.float32)
+                vec = np.concatenate([hog_vec, hist.astype(np.float32), stats], axis=0)
+
+        feats.append(vec)
+
+    return np.vstack(feats).astype(np.float32)
+
+
+def build_traditional_model(
+    model_name: str,
+    pca_components: int | float | None = 128,
+    seed: int = 42,
+    **kwargs: Any,
+) -> Pipeline:
+    """Khởi tạo Pipeline ML truyền thống: StandardScaler -> (PCA) -> Classifier.
+
+    Hỗ trợ:
+      - "knn"           : KNeighborsClassifier (mặc định k=5, weights="distance")
+      - "svm"           : SVC (kernel="rbf", class_weight="balanced", probability=True)
+      - "random_forest" : RandomForestClassifier (200 cây, class_weight="balanced")
+      - "logreg"        : LogisticRegression (L2, class_weight="balanced")
+
+    Mọi siêu tham số truyền qua `**kwargs` sẽ ghi đè mặc định của bộ phân loại.
+    """
+    name = model_name.strip().lower().replace(" ", "_")
+    alias_map = {
+        "rf": "random_forest",
+        "logistic_regression": "logreg",
+        "lr": "logreg",
+    }
+    name = alias_map.get(name, name)
+
+    if name == "knn":
+        params = {"n_neighbors": 5, "weights": "distance", "metric": "euclidean", "n_jobs": -1}
+        params.update(kwargs)
+        clf = KNeighborsClassifier(**params)
+    elif name == "svm":
+        params = {
+            "kernel": "rbf",
+            "C": 10.0,
+            "gamma": "scale",
+            "class_weight": "balanced",
+            "probability": True,
+            "random_state": seed,
+        }
+        params.update(kwargs)
+        clf = SVC(**params)
+    elif name == "random_forest":
+        params = {
+            "n_estimators": 200,
+            "max_depth": None,
+            "class_weight": "balanced",
+            "n_jobs": -1,
+            "random_state": seed,
+        }
+        params.update(kwargs)
+        clf = RandomForestClassifier(**params)
+    elif name == "logreg":
+        params = {
+            "C": 1.0,
+            "max_iter": 1000,
+            "class_weight": "balanced",
+            "random_state": seed,
+        }
+        params.update(kwargs)
+        clf = LogisticRegression(**params)
+    else:
+        raise ValueError(
+            f"Không hỗ trợ traditional model '{model_name}'. Các lựa chọn hợp lệ: {TRADITIONAL_MODELS}"
+        )
+
+    steps: list[tuple[str, Any]] = [("scaler", StandardScaler())]
+    if pca_components is not None:
+        steps.append(("pca", PCA(n_components=pca_components, random_state=seed)))
+    steps.append(("clf", clf))
+    return Pipeline(steps)
