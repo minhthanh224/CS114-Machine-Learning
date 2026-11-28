@@ -114,6 +114,12 @@ def parse_args() -> argparse.Namespace:
         help="Bật/tắt Online Data Augmentation trên tập Train.",
     )
     parser.add_argument(
+        "--color-jitter",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Bật/tắt ColorJitter nhẹ khi Augmentation (mặc định tắt để giữ nguyên độ mờ phổi).",
+    )
+    parser.add_argument(
         "--class-weights",
         action=argparse.BooleanOptionalAction,
         default=True,
@@ -402,6 +408,7 @@ def train_deep(args: argparse.Namespace) -> None:
         use_aug=args.aug,
         deduplicate=args.deduplicate,
         group_near_dups=args.group_near_dups,
+        use_color_jitter=args.color_jitter,
     )
 
     model = build_model(
@@ -420,6 +427,7 @@ def train_deep(args: argparse.Namespace) -> None:
         "pretrained": bool(args.pretrained and args.model != "custom_cnn"),
         "freeze_backbone": args.freeze_backbone,
         "use_aug": args.aug,
+        "use_color_jitter": bool(args.aug and args.color_jitter),
         "use_class_weights": args.class_weights,
         "class_weights": data["class_weights"].tolist() if args.class_weights else None,
         "img_size": args.img_size,
