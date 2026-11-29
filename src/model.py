@@ -16,9 +16,21 @@ from sklearn.preprocessing import StandardScaler
 from sklearn.svm import SVC
 from torchvision import models
 
-MODELS = ["custom_cnn", "resnet50", "densenet121"]
+MODELS = ["custom_cnn", "resnet50", "resnet50_radimagenet", "densenet121"]
 TRADITIONAL_MODELS = ["knn", "svm", "random_forest", "logreg"]
 ALL_MODELS = MODELS + TRADITIONAL_MODELS
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_RADIMAGENET_RESNET50 = REPO_ROOT / "pretrained" / "RadImageNet_ResNet50.pt"
+
+_RADIMAGENET_PREFIX_MAP = {
+    "backbone.0.": "conv1.",
+    "backbone.1.": "bn1.",
+    "backbone.4.": "layer1.",
+    "backbone.5.": "layer2.",
+    "backbone.6.": "layer3.",
+    "backbone.7.": "layer4.",
+}
 
 
 def _conv_block(in_channels: int, out_channels: int) -> nn.Sequential:
@@ -75,6 +87,52 @@ def build_resnet50(
     return model
 
 
+def build_resnet50_radimagenet(
+    num_classes: int = 4,
+    pretrained: bool = True,
+    freeze_backbone: bool = False,
+    dropout: float = 0.3,
+    checkpoint_path: str | Path = DEFAULT_RADIMAGENET_RESNET50,
+) -> nn.Module:
+    """ResNet50 khởi tạo từ trọng số y khoa RadImageNet (Lab-Rasool/RadImageNet ResNet50.pt)."""
+    model = models.resnet50(weights=None)
+
+    if pretrained:
+        ckpt = Path(checkpoint_path)
+        if not ckpt.exists():
+            raise FileNotFoundError(
+                f"Không tìm thấy checkpoint RadImageNet tại '{ckpt}'. "
+                "Tải file ResNet50.pt từ https://huggingface.co/Lab-Rasool/RadImageNet vào đường dẫn trên."
+            )
+        raw_sd = torch.load(ckpt, map_location="cpu", weights_only=True)
+        remapped_sd: dict[str, torch.Tensor] = {}
+        for k, v in raw_sd.items():
+            new_k = k
+            for old_prefix, new_prefix in _RADIMAGENET_PREFIX_MAP.items():
+                if k.startswith(old_prefix):
+                    new_k = new_prefix + k[len(old_prefix):]
+                    break
+            remapped_sd[new_k] = v
+
+        missing, unexpected = model.load_state_dict(remapped_sd, strict=False)
+        non_fc_missing = [k for k in missing if not k.startswith("fc.")]
+        if non_fc_missing or unexpected:
+            raise RuntimeError(
+                f"Lỗi map trọng số RadImageNet: missing={non_fc_missing[:5]}, unexpected={unexpected[:5]}"
+            )
+
+    if freeze_backbone:
+        for param in model.parameters():
+            param.requires_grad = False
+
+    in_features = model.fc.in_features  # 2048
+    model.fc = nn.Sequential(
+        nn.Dropout(p=dropout),
+        nn.Linear(in_features, num_classes),
+    )
+    return model
+
+
 def build_densenet121(
     num_classes: int = 4,
     pretrained: bool = True,
@@ -109,6 +167,13 @@ def build_model(
         return CustomCNN(num_classes=num_classes, dropout=dropout)
     if name == "resnet50":
         return build_resnet50(
+            num_classes=num_classes,
+            pretrained=pretrained,
+            freeze_backbone=freeze_backbone,
+            dropout=dropout,
+        )
+    if name == "resnet50_radimagenet":
+        return build_resnet50_radimagenet(
             num_classes=num_classes,
             pretrained=pretrained,
             freeze_backbone=freeze_backbone,
