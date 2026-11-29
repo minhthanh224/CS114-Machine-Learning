@@ -538,18 +538,22 @@ def get_dataloaders(
     test_ds = ChestXrayDataset(te_p, te_y, transform=eval_tf)
 
     pin_memory = torch.cuda.is_available()
+    persistent = num_workers > 0
 
     train_loader = DataLoader(
         train_ds, batch_size=batch_size, shuffle=True,
         num_workers=num_workers, pin_memory=pin_memory, drop_last=True,
+        persistent_workers=persistent,
     )
     val_loader = DataLoader(
         val_ds, batch_size=batch_size, shuffle=False,
         num_workers=num_workers, pin_memory=pin_memory,
+        persistent_workers=persistent,
     )
     test_loader = DataLoader(
         test_ds, batch_size=batch_size, shuffle=False,
         num_workers=num_workers, pin_memory=pin_memory,
+        persistent_workers=persistent,
     )
 
     class_weights = compute_class_weights(tr_y, len(CLASSES))
