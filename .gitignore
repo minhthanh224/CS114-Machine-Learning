@@ -6,6 +6,7 @@ data/
 *.h5
 *.joblib
 *.zip
+outputs/
 
 # Local notebooks
 ju_nb/
