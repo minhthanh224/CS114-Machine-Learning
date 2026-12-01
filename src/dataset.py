@@ -24,6 +24,8 @@ CLASS_TO_IDX = {cls: idx for idx, cls in enumerate(CLASSES)}
 
 IMAGENET_MEAN = [0.485, 0.456, 0.406]
 IMAGENET_STD = [0.229, 0.224, 0.225]
+RADIMAGENET_MEAN = [0.5, 0.5, 0.5]
+RADIMAGENET_STD = [0.5, 0.5, 0.5]
 
 _RESAMPLE_BILINEAR = getattr(Image, "Resampling", Image).BILINEAR
 
@@ -485,11 +487,18 @@ class ChestXrayDataset(Dataset):
         return img, label
 
 
-def get_transforms(img_size: int = 224, use_aug: bool = True):
+def get_transforms(img_size: int = 224, use_aug: bool = True, norm_mode: str = "imagenet"):
+    if norm_mode == "radimagenet":
+        mean, std = RADIMAGENET_MEAN, RADIMAGENET_STD
+    elif norm_mode == "imagenet":
+        mean, std = IMAGENET_MEAN, IMAGENET_STD
+    else:
+        raise ValueError(f"norm_mode='{norm_mode}' không hợp lệ. Chọn 'imagenet' hoặc 'radimagenet'.")
+
     eval_tf = transforms.Compose([
         transforms.Resize((img_size, img_size)),
         transforms.ToTensor(),
-        transforms.Normalize(mean=IMAGENET_MEAN, std=IMAGENET_STD),
+        transforms.Normalize(mean=mean, std=std),
     ])
 
     if not use_aug:
@@ -500,7 +509,7 @@ def get_transforms(img_size: int = 224, use_aug: bool = True):
         transforms.RandomAffine(degrees=10, translate=(0.03, 0.03), scale=(0.97, 1.07)),
         transforms.ColorJitter(brightness=0.1, contrast=0.15),
         transforms.ToTensor(),
-        transforms.Normalize(mean=IMAGENET_MEAN, std=IMAGENET_STD),
+        transforms.Normalize(mean=mean, std=std),
     ])
     return train_tf, eval_tf
 
@@ -512,13 +521,21 @@ def compute_class_weights(labels: list[int], num_classes: int) -> torch.Tensor:
     return torch.tensor(weights, dtype=torch.float32)
 
 
+def _seed_worker(worker_id: int) -> None:
+    """Cố định seed cho từng DataLoader worker (tương thích Windows spawn)."""
+    worker_seed = torch.initial_seed() % (2**32)
+    np.random.seed(worker_seed)
+    random.seed(worker_seed)
+
+
 def get_dataloaders(
     data_dir: str | Path = "data/COVID-19_Radiography_Dataset",
     img_size: int = 224,
     batch_size: int = 32,
-    num_workers: int = 0,
+    num_workers: int = 4,
     seed: int = 42,
     use_aug: bool = True,
+    norm_mode: str = "imagenet",
     deduplicate: bool = True,
     group_near_dups: bool = True,
     use_cache: bool = True,
@@ -531,7 +548,7 @@ def get_dataloaders(
         use_cache=use_cache,
     )
 
-    train_tf, eval_tf = get_transforms(img_size=img_size, use_aug=use_aug)
+    train_tf, eval_tf = get_transforms(img_size=img_size, use_aug=use_aug, norm_mode=norm_mode)
 
     train_ds = ChestXrayDataset(tr_p, tr_y, transform=train_tf)
     val_ds = ChestXrayDataset(va_p, va_y, transform=eval_tf)
@@ -539,21 +556,42 @@ def get_dataloaders(
 
     pin_memory = torch.cuda.is_available()
     persistent = num_workers > 0
+    prefetch = 2 if num_workers > 0 else None
+
+    train_generator = torch.Generator()
+    train_generator.manual_seed(seed)
 
     train_loader = DataLoader(
-        train_ds, batch_size=batch_size, shuffle=True,
-        num_workers=num_workers, pin_memory=pin_memory, drop_last=True,
+        train_ds,
+        batch_size=batch_size,
+        shuffle=True,
+        num_workers=num_workers,
+        pin_memory=pin_memory,
+        drop_last=True,
         persistent_workers=persistent,
+        prefetch_factor=prefetch,
+        worker_init_fn=_seed_worker if num_workers > 0 else None,
+        generator=train_generator,
     )
     val_loader = DataLoader(
-        val_ds, batch_size=batch_size, shuffle=False,
-        num_workers=num_workers, pin_memory=pin_memory,
+        val_ds,
+        batch_size=batch_size,
+        shuffle=False,
+        num_workers=num_workers,
+        pin_memory=pin_memory,
         persistent_workers=persistent,
+        prefetch_factor=prefetch,
+        worker_init_fn=_seed_worker if num_workers > 0 else None,
     )
     test_loader = DataLoader(
-        test_ds, batch_size=batch_size, shuffle=False,
-        num_workers=num_workers, pin_memory=pin_memory,
+        test_ds,
+        batch_size=batch_size,
+        shuffle=False,
+        num_workers=num_workers,
+        pin_memory=pin_memory,
         persistent_workers=persistent,
+        prefetch_factor=prefetch,
+        worker_init_fn=_seed_worker if num_workers > 0 else None,
     )
 
     class_weights = compute_class_weights(tr_y, len(CLASSES))
