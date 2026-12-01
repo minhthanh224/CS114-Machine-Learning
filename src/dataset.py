@@ -5,6 +5,7 @@ import io
 import json
 import os
 import random
+import tempfile
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -415,17 +416,22 @@ def prepare_splits(
         f"_v{int(val_size * 100)}_t{int(test_size * 100)}_s{seed}.json"
     )
     cache_path = data_dir / cache_name
+    dir_key = hashlib.md5(str(data_dir.resolve()).encode("utf-8")).hexdigest()[:10]
+    fallback_cache_path = Path(tempfile.gettempdir()) / f"cs114_{dir_key}_{cache_name.lstrip('.')}"
 
-    if use_cache and cache_path.exists():
-        try:
-            cached = json.loads(cache_path.read_text(encoding="utf-8"))
-            if cached.get("raw_total") == len(raw_paths):
-                tr = ([data_dir / p for p in cached["train_paths"]], cached["train_labels"])
-                va = ([data_dir / p for p in cached["val_paths"]], cached["val_labels"])
-                te = ([data_dir / p for p in cached["test_paths"]], cached["test_labels"])
-                return tr, va, te
-        except Exception:
-            pass
+    if use_cache:
+        for cand_cache in (cache_path, fallback_cache_path):
+            if not cand_cache.exists():
+                continue
+            try:
+                cached = json.loads(cand_cache.read_text(encoding="utf-8"))
+                if cached.get("raw_total") == len(raw_paths):
+                    tr = ([data_dir / p for p in cached["train_paths"]], cached["train_labels"])
+                    va = ([data_dir / p for p in cached["val_paths"]], cached["val_labels"])
+                    te = ([data_dir / p for p in cached["test_paths"]], cached["test_labels"])
+                    return tr, va, te
+            except Exception:
+                pass
 
     groups: list[int] | None = None
     dedup_stats: dict[str, int] = {"raw_total": len(raw_paths), "kept_total": len(raw_paths), "removed_total": 0}
@@ -448,23 +454,26 @@ def prepare_splits(
     )
 
     if use_cache:
-        try:
-            payload = {
-                "raw_total": len(raw_paths),
-                "dedup_stats": dedup_stats,
-                "near_dup_groups": near_dup_groups,
-                "seed": seed,
-                "train_paths": [p.relative_to(data_dir).as_posix() for p in tr_p],
-                "train_labels": tr_y,
-                "val_paths": [p.relative_to(data_dir).as_posix() for p in va_p],
-                "val_labels": va_y,
-                "test_paths": [p.relative_to(data_dir).as_posix() for p in te_p],
-                "test_labels": te_y,
-            }
-            cache_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-        except OSError:
-            # Bỏ qua nếu data_dir chỉ cho đọc (ví dụ /kaggle/input/...)
-            pass
+        payload = {
+            "raw_total": len(raw_paths),
+            "dedup_stats": dedup_stats,
+            "near_dup_groups": near_dup_groups,
+            "seed": seed,
+            "train_paths": [p.relative_to(data_dir).as_posix() for p in tr_p],
+            "train_labels": tr_y,
+            "val_paths": [p.relative_to(data_dir).as_posix() for p in va_p],
+            "val_labels": va_y,
+            "test_paths": [p.relative_to(data_dir).as_posix() for p in te_p],
+            "test_labels": te_y,
+        }
+        payload_text = json.dumps(payload, indent=2)
+        for target_cache in (cache_path, fallback_cache_path):
+            try:
+                target_cache.write_text(payload_text, encoding="utf-8")
+                break
+            except OSError:
+                # Nếu data_dir chỉ cho đọc (ví dụ /kaggle/input/...), tự động lưu cache sang thư mục tạm
+                continue
 
     return (tr_p, tr_y), (va_p, va_y), (te_p, te_y)
 
@@ -487,14 +496,18 @@ class ChestXrayDataset(Dataset):
         return img, label
 
 
-def get_transforms(img_size: int = 224, use_aug: bool = True, norm_mode: str = "imagenet"):
+def get_transforms(
+    img_size: int = 224,
+    use_aug: bool = True,
+    norm_mode: str = "imagenet",
+    use_color_jitter: bool = False,
+):
     if norm_mode == "radimagenet":
         mean, std = RADIMAGENET_MEAN, RADIMAGENET_STD
     elif norm_mode == "imagenet":
         mean, std = IMAGENET_MEAN, IMAGENET_STD
     else:
         raise ValueError(f"norm_mode='{norm_mode}' không hợp lệ. Chọn 'imagenet' hoặc 'radimagenet'.")
-
     eval_tf = transforms.Compose([
         transforms.Resize((img_size, img_size)),
         transforms.ToTensor(),
@@ -504,13 +517,17 @@ def get_transforms(img_size: int = 224, use_aug: bool = True, norm_mode: str = "
     if not use_aug:
         return eval_tf, eval_tf
 
-    train_tf = transforms.Compose([
+    aug_ops = [
         transforms.Resize((img_size, img_size)),
-        transforms.RandomAffine(degrees=10, translate=(0.03, 0.03), scale=(0.97, 1.07)),
-        transforms.ColorJitter(brightness=0.1, contrast=0.15),
+        transforms.RandomAffine(degrees=7, translate=(0.02, 0.02), scale=(0.97, 1.05)),
+    ]
+    if use_color_jitter:
+        aug_ops.append(transforms.ColorJitter(brightness=0.08, contrast=0.1))
+    aug_ops.extend([
         transforms.ToTensor(),
         transforms.Normalize(mean=mean, std=std),
     ])
+    train_tf = transforms.Compose(aug_ops)
     return train_tf, eval_tf
 
 
@@ -539,6 +556,7 @@ def get_dataloaders(
     deduplicate: bool = True,
     group_near_dups: bool = True,
     use_cache: bool = True,
+    use_color_jitter: bool = False,
 ):
     (tr_p, tr_y), (va_p, va_y), (te_p, te_y) = prepare_splits(
         data_dir=data_dir,
@@ -548,7 +566,12 @@ def get_dataloaders(
         use_cache=use_cache,
     )
 
-    train_tf, eval_tf = get_transforms(img_size=img_size, use_aug=use_aug, norm_mode=norm_mode)
+    train_tf, eval_tf = get_transforms(
+        img_size=img_size,
+        use_aug=use_aug,
+        norm_mode=norm_mode,
+        use_color_jitter=use_color_jitter,
+    )
 
     train_ds = ChestXrayDataset(tr_p, tr_y, transform=train_tf)
     val_ds = ChestXrayDataset(va_p, va_y, transform=eval_tf)

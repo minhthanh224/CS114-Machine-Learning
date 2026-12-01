@@ -157,6 +157,7 @@ def train_deep_model(args: argparse.Namespace) -> None:
         seed=args.seed,
         use_aug=use_aug,
         norm_mode=norm_mode,
+        use_color_jitter=args.color_jitter,
     )
 
     model = build_model(
@@ -178,6 +179,7 @@ def train_deep_model(args: argparse.Namespace) -> None:
             "pretrained": pretrained if args.model not in {"custom_cnn", "plain34"} else False,
             "freeze_backbone": args.freeze_backbone,
             "use_aug": use_aug,
+            "use_color_jitter": bool(use_aug and args.color_jitter),
             "norm_mode": norm_mode,
             "img_size": args.img_size,
             "batch_size": args.batch_size,
@@ -481,6 +483,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--no-pretrained", action="store_true")
     parser.add_argument("--freeze-backbone", action="store_true")
     parser.add_argument("--no-aug", action="store_true")
+    parser.add_argument(
+        "--color-jitter",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Bật/tắt ColorJitter nhẹ khi Augmentation (mặc định tắt để giữ nguyên độ mờ phổi).",
+    )
     parser.add_argument("--patience", type=int, default=5)
     parser.add_argument("--num-workers", type=int, default=4)
     parser.add_argument(
