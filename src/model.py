@@ -16,7 +16,17 @@ from sklearn.preprocessing import StandardScaler
 from sklearn.svm import SVC
 from torchvision import models
 
-MODELS = ["custom_cnn", "resnet50", "resnet50_radimagenet", "densenet121"]
+MODELS = [
+    "custom_cnn",
+    "plain34",
+    "resnet18",
+    "resnet34",
+    "resnet50",
+    "resnet101",
+    "resnet152",
+    "resnet50_radimagenet",
+    "densenet121",
+]
 TRADITIONAL_MODELS = ["knn", "svm", "random_forest", "logreg"]
 ALL_MODELS = MODELS + TRADITIONAL_MODELS
 
@@ -66,25 +76,126 @@ class CustomCNN(nn.Module):
         return x
 
 
+class PlainBlock(nn.Module):
+    """Khối 2 lớp Conv 3x3 giống BasicBlock của ResNet-34 nhưng KHÔNG có skip/residual connection."""
+
+    def __init__(self, in_channels: int, out_channels: int, stride: int = 1):
+        super().__init__()
+        self.conv1 = nn.Conv2d(
+            in_channels, out_channels, kernel_size=3, stride=stride, padding=1, bias=False
+        )
+        self.bn1 = nn.BatchNorm2d(out_channels)
+        self.relu = nn.ReLU(inplace=True)
+        self.conv2 = nn.Conv2d(
+            out_channels, out_channels, kernel_size=3, stride=1, padding=1, bias=False
+        )
+        self.bn2 = nn.BatchNorm2d(out_channels)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        out = self.relu(self.bn1(self.conv1(x)))
+        out = self.relu(self.bn2(self.conv2(out)))
+        return out
+
+
+class PlainNet34(nn.Module):
+    """Mạng CNN 34 lớp phẳng (Plain-34) tương đương ResNet-34 nhưng bỏ hoàn toàn Residual Connection.
+
+    Cấu trúc khớp 1-1 với ResNet-34 (He et al., 2015):
+      - Stem: Conv 7x7 (64, s=2) -> BN -> ReLU -> MaxPool 3x3 (s=2)  [1 lớp]
+      - Stage 1..4: [3, 4, 6, 3] khối PlainBlock (64->128->256->512) [32 lớp]
+      - Head: AdaptiveAvgPool2d(1x1) -> Dropout -> Linear(512, C)    [1 lớp]
+      Tổng = 34 lớp có trọng số (không có nhánh tắt x + F(x) và downsample 1x1).
+    """
+
+    def __init__(self, num_classes: int = 4, dropout: float = 0.3):
+        super().__init__()
+        self.conv1 = nn.Conv2d(3, 64, kernel_size=7, stride=2, padding=3, bias=False)
+        self.bn1 = nn.BatchNorm2d(64)
+        self.relu = nn.ReLU(inplace=True)
+        self.maxpool = nn.MaxPool2d(kernel_size=3, stride=2, padding=1)
+
+        self.layer1 = self._make_stage(64, 64, num_blocks=3, stride=1)
+        self.layer2 = self._make_stage(64, 128, num_blocks=4, stride=2)
+        self.layer3 = self._make_stage(128, 256, num_blocks=6, stride=2)
+        self.layer4 = self._make_stage(256, 512, num_blocks=3, stride=2)
+
+        self.avgpool = nn.AdaptiveAvgPool2d((1, 1))
+        self.fc = nn.Sequential(
+            nn.Dropout(p=dropout),
+            nn.Linear(512, num_classes),
+        )
+
+        # Khởi tạo Kaiming He chuẩn giống torchvision.models.ResNet
+        for m in self.modules():
+            if isinstance(m, nn.Conv2d):
+                nn.init.kaiming_normal_(m.weight, mode="fan_out", nonlinearity="relu")
+            elif isinstance(m, nn.BatchNorm2d):
+                nn.init.constant_(m.weight, 1.0)
+                nn.init.constant_(m.bias, 0.0)
+
+    @staticmethod
+    def _make_stage(in_channels: int, out_channels: int, num_blocks: int, stride: int) -> nn.Sequential:
+        blocks = [PlainBlock(in_channels, out_channels, stride=stride)]
+        for _ in range(1, num_blocks):
+            blocks.append(PlainBlock(out_channels, out_channels, stride=1))
+        return nn.Sequential(*blocks)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x = self.maxpool(self.relu(self.bn1(self.conv1(x))))
+        x = self.layer1(x)
+        x = self.layer2(x)
+        x = self.layer3(x)
+        x = self.layer4(x)
+        x = torch.flatten(self.avgpool(x), 1)
+        x = self.fc(x)
+        return x
+
+
+_TORCHVISION_RESNETS = {
+    "resnet18": (models.resnet18, models.ResNet18_Weights.DEFAULT),
+    "resnet34": (models.resnet34, models.ResNet34_Weights.DEFAULT),
+    "resnet50": (models.resnet50, models.ResNet50_Weights.DEFAULT),
+    "resnet101": (models.resnet101, models.ResNet101_Weights.DEFAULT),
+    "resnet152": (models.resnet152, models.ResNet152_Weights.DEFAULT),
+}
+
+
+def build_resnet(
+    model_name: str = "resnet50",
+    num_classes: int = 4,
+    pretrained: bool = True,
+    freeze_backbone: bool = False,
+    dropout: float = 0.3,
+) -> nn.Module:
+    builder, default_weights = _TORCHVISION_RESNETS[model_name]
+    weights = default_weights if pretrained else None
+    model = builder(weights=weights)
+
+    if freeze_backbone:
+        for param in model.parameters():
+            param.requires_grad = False
+
+    in_features = model.fc.in_features
+    model.fc = nn.Sequential(
+        nn.Dropout(p=dropout),
+        nn.Linear(in_features, num_classes),
+    )
+    return model
+
+
 def build_resnet50(
     num_classes: int = 4,
     pretrained: bool = True,
     freeze_backbone: bool = False,
     dropout: float = 0.3,
 ) -> nn.Module:
-    weights = models.ResNet50_Weights.DEFAULT if pretrained else None
-    model = models.resnet50(weights=weights)
-
-    if freeze_backbone:
-        for param in model.parameters():
-            param.requires_grad = False
-
-    in_features = model.fc.in_features  # 2048
-    model.fc = nn.Sequential(
-        nn.Dropout(p=dropout),
-        nn.Linear(in_features, num_classes),
+    return build_resnet(
+        model_name="resnet50",
+        num_classes=num_classes,
+        pretrained=pretrained,
+        freeze_backbone=freeze_backbone,
+        dropout=dropout,
     )
-    return model
 
 
 def build_resnet50_radimagenet(
@@ -165,8 +276,11 @@ def build_model(
 
     if name == "custom_cnn":
         return CustomCNN(num_classes=num_classes, dropout=dropout)
-    if name == "resnet50":
-        return build_resnet50(
+    if name in {"plain34", "plainnet34", "plain_cnn34"}:
+        return PlainNet34(num_classes=num_classes, dropout=dropout)
+    if name in _TORCHVISION_RESNETS:
+        return build_resnet(
+            model_name=name,
             num_classes=num_classes,
             pretrained=pretrained,
             freeze_backbone=freeze_backbone,
