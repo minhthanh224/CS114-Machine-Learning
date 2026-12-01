@@ -41,6 +41,8 @@ def set_seed(seed: int = 42) -> None:
     torch.manual_seed(seed)
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(seed)
+        torch.backends.cudnn.deterministic = True
+        torch.backends.cudnn.benchmark = False
 
 
 def train_one_epoch(
@@ -103,6 +105,7 @@ def evaluate_deep(
     max_batches: int | None = None,
 ) -> tuple[float, np.ndarray, np.ndarray, np.ndarray]:
     model.eval()
+    use_amp = device.type == "cuda"
     total_loss = 0.0
     total_samples = 0
     y_true_all: list[np.ndarray] = []
@@ -116,9 +119,11 @@ def evaluate_deep(
         images = images.to(device, non_blocking=True)
         labels = labels.to(device, non_blocking=True)
 
-        logits = model(images)
-        loss = criterion(logits, labels)
-        probs = torch.softmax(logits, dim=1)
+        with torch.amp.autocast(device_type=device.type, enabled=use_amp):
+            logits = model(images)
+            loss = criterion(logits, labels)
+
+        probs = torch.softmax(logits.float(), dim=1)
         preds = probs.argmax(dim=1)
 
         bs = labels.size(0)
@@ -142,6 +147,7 @@ def train_deep_model(args: argparse.Namespace) -> None:
     lr = args.lr if args.lr is not None else (1e-3 if args.model == "custom_cnn" else 1e-4)
     pretrained = not args.no_pretrained
     use_aug = not args.no_aug
+    norm_mode = "radimagenet" if args.model == "resnet50_radimagenet" else "imagenet"
 
     data = get_dataloaders(
         data_dir=args.data_dir,
@@ -150,6 +156,7 @@ def train_deep_model(args: argparse.Namespace) -> None:
         num_workers=args.num_workers,
         seed=args.seed,
         use_aug=use_aug,
+        norm_mode=norm_mode,
     )
 
     model = build_model(
@@ -168,11 +175,13 @@ def train_deep_model(args: argparse.Namespace) -> None:
         config={
             "model_name": args.model,
             "model_type": "deep_learning",
-            "pretrained": pretrained if args.model != "custom_cnn" else False,
+            "pretrained": pretrained if args.model not in {"custom_cnn", "plain34"} else False,
             "freeze_backbone": args.freeze_backbone,
             "use_aug": use_aug,
+            "norm_mode": norm_mode,
             "img_size": args.img_size,
             "batch_size": args.batch_size,
+            "num_workers": args.num_workers,
             "lr": lr,
             "weight_decay": args.weight_decay,
             "dropout": args.dropout,
@@ -473,7 +482,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--freeze-backbone", action="store_true")
     parser.add_argument("--no-aug", action="store_true")
     parser.add_argument("--patience", type=int, default=5)
-    parser.add_argument("--num-workers", type=int, default=0)
+    parser.add_argument("--num-workers", type=int, default=4)
     parser.add_argument(
         "--max-batches",
         type=int,
